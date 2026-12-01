@@ -1,0 +1,220 @@
+diff --git a/python/quantum_sensing/__init__.py b/python/quantum_sensing/__init__.py
+index 61161eb..abc2d84 100644
+--- a/python/quantum_sensing/__init__.py
++++ b/python/quantum_sensing/__init__.py
+@@ -10,6 +10,7 @@ from quantum_sensing.conversions import (
+     loss_lim_dB,
+ )
+ 
++from quantum_sensing.gpu import use_cuquantum
+ from quantum_sensing.dynamics import (
+     get_state_mzi_heis, get_state_arms, get_state_single_mode,
+     get_state_single_mode_rp, apply_bs,
+diff --git a/python/quantum_sensing/dynamics.py b/python/quantum_sensing/dynamics.py
+index 2b541eb..120bd3d 100644
+--- a/python/quantum_sensing/dynamics.py
++++ b/python/quantum_sensing/dynamics.py
+@@ -17,7 +17,19 @@ from .conversions import loss_to_kappa, phirms_to_chi, ba_to_g
+ # ---------------------------------------------------------------------------
+ 
+ def _ensure_dm(state, N_basis=None):
+-    """Convert ket -> density matrix if needed."""
++    """Convert ket -> density matrix if needed.
++
++    With ``N_basis`` given, a state built at a smaller cutoff is zero-padded to
++    ``N_basis`` levels (its support is unchanged; the channel gets room to spread
++    into), so one probe can be reused across a Fock-cutoff convergence ladder. A
++    state with more levels than ``N_basis`` raises instead of being truncated.
++    """
++    n = state.shape[0]
++    if N_basis is not None and n != N_basis:
++        if n > N_basis:
++            raise ValueError(f"state has {n} levels but N_basis={N_basis}; build it at <= N_basis")
++        pad = ((0, N_basis - n), (0, 0)) if state.isket else ((0, N_basis - n), (0, N_basis - n))
++        state = qt.Qobj(np.pad(state.full(), pad))
+     if state.isket:
+         return qt.ket2dm(state)
+     return state
+@@ -220,6 +232,7 @@ def get_state_single_mode(
+     N_basis=20,
+     rho=None,
+     H_extra=None,
++    solver_options=None,
+ ):
+     """
+     Single-mode channel with 3-stage noise pipeline:
+@@ -228,12 +241,21 @@ def get_state_single_mode(
+         3. Output noise  (eta_out, pn_out)
+ 
+     Mirrors Julia DynamicsHelper.get_state_single_mode exactly.
++
++    solver_options : dict or None
++        Forwarded as ``options`` to every ``qt.mesolve`` call (the Julia port's
++        ``solver_kwargs``). QuTiP's defaults (atol 1e-8, rtol 1e-6, nsteps 2500)
++        are too loose for calculate_qfi's central difference (step 1e-5) and too
++        small a step budget under strong back-action (kappa_ba ~ 10);
++        ``dict(atol=1e-12, rtol=1e-10, nsteps=1_000_000)`` is a safe choice.
++    rho may be built at a smaller cutoff than N_basis; it is zero-padded.
+     """
++    opts = {} if solver_options is None else {"options": solver_options}
+     # Default state
+     if rho is None:
+         rho0 = qt.ket2dm(qt.coherent(N_basis, 1.0))
+     else:
+-        rho0 = _ensure_dm(rho)
++        rho0 = _ensure_dm(rho, N_basis)
+ 
+     a = qt.destroy(N_basis)
+     n_op = a.dag() * a
+@@ -252,7 +274,7 @@ def get_state_single_mode(
+         rho1 = rho0
+     else:
+         H_zero = 0 * n_op
+-        res_in = qt.mesolve(H_zero, rho0, [0, t_in], L_in)
++        res_in = qt.mesolve(H_zero, rho0, [0, t_in], L_in, **opts)
+         rho1 = res_in.states[-1]
+ 
+     # --- Stage 2: Sensing channel ---
+@@ -272,7 +294,7 @@ def get_state_single_mode(
+     if sigma_p > 0.0:
+         L_ch.append(1j * np.sqrt(sigma_p) * (a.dag() - a))
+ 
+-    res_ch = qt.mesolve(H, rho1, [0.0, t_final], L_ch)
++    res_ch = qt.mesolve(H, rho1, [0.0, t_final], L_ch, **opts)
+     rho_sensed = res_ch.states[-1]
+ 
+     # --- Stage 3: Output noise ---
+@@ -289,7 +311,7 @@ def get_state_single_mode(
+         return rho_sensed
+ 
+     H_zero = 0 * n_op
+-    res_out = qt.mesolve(H_zero, rho_sensed, [0, t_out], L_out)
++    res_out = qt.mesolve(H_zero, rho_sensed, [0, t_out], L_out, **opts)
+     return res_out.states[-1]
+ 
+ 
+diff --git a/python/quantum_sensing/gpu.py b/python/quantum_sensing/gpu.py
+new file mode 100644
+index 0000000..881eb68
+--- /dev/null
++++ b/python/quantum_sensing/gpu.py
+@@ -0,0 +1,52 @@
++"""Optional GPU execution of the channels through qutip-cuquantum (NVIDIA cuDensityMat).
++
++The channel functions need no change. With the backend switched on, the operators they
++build and the states they evolve live in QuTiP's ``cuDensity`` data layer and ``mesolve``
++runs on the GPU with QuTiP's Verner-7 integrator; ``calculate_qfi`` / ``calculate_cfi``
++pull the output back to the host for the eigendecomposition.
++
++Install (CUDA 12 toolkit on the path)::
++
++    pip install "qutip-cuquantum[cuda12]"
++
++Usage::
++
++    probes = {...}                       # build ALL input states first (see below)
++    quantum_sensing.use_cuquantum()
++    F = calculate_qfi(dynamics=get_state_single_mode_rp, param_type="epsilon_a",
++                      rho=probes["squeezed"], N_basis=2000, kappa_ba=9.5, eta_ch=0.95,
++                      solver_options=dict(atol=1e-12, rtol=1e-10, nsteps=1_000_000))
++
++Build input states before calling :func:`use_cuquantum`. Once the backend is the default
++data type, every new ``Qobj`` is created in the GPU layer, which holds square operators and
++density matrices but not kets ("Rectangular CuOperator are not supported"). States created
++earlier stay in the Dense layer and are converted when the channel forms the density
++matrix. ``get_state_single_mode`` zero-pads an input state to ``N_basis``, so one probe
++built at a modest cutoff serves every cutoff of a convergence ladder.
++
++Measured on an NVIDIA H200 (qutip 5.3.1, qutip-cuquantum with cuquantum 26.9): the GPU
++and CPU results agree to 1e-8 .. 1e-13 for squeezed, coherent, cat and Fock probes with
++channel loss, phase noise and output loss; one QFI of the squeezed vacuum at
++kappa_ba = 9.53 with eta_ch = 0.95 (three channel solves) took 87 s at 1000 levels and
++510 s at 2000 levels.
++"""
++
++
++def use_cuquantum(enable=True, ctx=None):
++    """Switch the qutip-cuquantum backend on (``enable=True``) or restore QuTiP's CPU defaults.
++
++    ``ctx`` is a ``cuquantum.densitymat.WorkStream``; one is created when omitted.
++    Returns the WorkStream in use (None when disabling).
++    """
++    try:
++        import qutip_cuquantum
++    except ImportError as err:
++        raise ImportError("qutip-cuquantum is not installed: pip install 'qutip-cuquantum[cuda12]'") from err
++    if not enable:
++        qutip_cuquantum.set_as_default(reverse=True)
++        return None
++    if ctx is None:
++        from cuquantum.densitymat import WorkStream
++        ctx = WorkStream()
++    qutip_cuquantum.set_as_default(ctx)
++    return ctx
+diff --git a/python/tests/test_solver_options_and_gpu.py b/python/tests/test_solver_options_and_gpu.py
+new file mode 100644
+index 0000000..f6121ba
+--- /dev/null
++++ b/python/tests/test_solver_options_and_gpu.py
+@@ -0,0 +1,61 @@
++"""solver_options pass-through, zero-padding of the input state, and the optional GPU backend.
++
++CPU part: ~1 min. The GPU test runs only where qutip-cuquantum is installed.
++"""
++import numpy as np
++import pytest
++import qutip as qt
++
++import quantum_sensing as qs
++
++TIGHT = dict(atol=1e-12, rtol=1e-10, nsteps=1_000_000)
++KAPPA_31HZ = 0.949          # kappa_ba at 31.6 Hz for current LIGO
++
++
++def _squeezed(N, nbar=5.0):
++    return (qt.squeeze(N, -np.arcsinh(np.sqrt(nbar))) * qt.fock(N, 0)).unit()
++
++
++def _qfi(psi, N, **ch):
++    return qs.calculate_qfi(dynamics=qs.get_state_single_mode_rp, param_type="epsilon_a",
++                            rho=psi, N_basis=N, **ch)
++
++
++def test_solver_options_reach_mesolve():
++    # Lossless coherent state: QFI = 4 exactly. The central difference needs tight tolerances;
++    # QuTiP's defaults give ~4.009, the tight options 4.000 to 1e-8.
++    psi = qt.coherent(120, np.sqrt(5.0))
++    loose = _qfi(psi, 120, kappa_ba=KAPPA_31HZ)
++    tight = _qfi(psi, 120, kappa_ba=KAPPA_31HZ, solver_options=TIGHT)
++    assert tight == pytest.approx(4.0, rel=1e-7)
++    assert abs(loose - 4.0) > 10 * abs(tight - 4.0)
++
++
++def test_input_state_is_zero_padded_to_N_basis():
++    # A Fock state is exact at any cutoff, so |5> built at 60 levels and run at N_basis=160 must
++    # give the same result as |5> built at 160 levels; a state larger than N_basis is an error.
++    a = _qfi(qt.fock(60, 5), 160, kappa_ba=KAPPA_31HZ, eta_ch=0.95, solver_options=TIGHT)
++    b = _qfi(qt.fock(160, 5), 160, kappa_ba=KAPPA_31HZ, eta_ch=0.95, solver_options=TIGHT)
++    assert a == pytest.approx(b, rel=1e-10)
++    with pytest.raises(ValueError):
++        _qfi(qt.fock(160, 5), 120, kappa_ba=KAPPA_31HZ)
++
++
++def test_strong_backaction_needs_the_step_budget():
++    # kappa ~ 9.5 (10 Hz): with the default nsteps=2500 the solve aborts; the option fixes it.
++    psi = qt.coherent(300, np.sqrt(5.0))
++    assert _qfi(psi, 300, kappa_ba=9.53, solver_options=dict(TIGHT, rtol=1e-8)) == pytest.approx(4.0, rel=1e-4)
++
++
++def test_gpu_backend_matches_cpu():
++    pytest.importorskip("qutip_cuquantum")
++    psi = _squeezed(200)
++    cat = (qt.coherent(200, 2.0) + qt.coherent(200, -2.0)).unit()
++    ref = {"sq": _qfi(psi, 200, kappa_ba=KAPPA_31HZ, eta_ch=0.95, solver_options=TIGHT),
++           "cat": _qfi(cat, 200, kappa_ba=KAPPA_31HZ, eta_ch=0.95, pn_in=0.2, solver_options=TIGHT)}
++    qs.use_cuquantum()
++    try:
++        assert _qfi(psi, 200, kappa_ba=KAPPA_31HZ, eta_ch=0.95, solver_options=TIGHT) == pytest.approx(ref["sq"], rel=1e-7)
++        assert _qfi(cat, 200, kappa_ba=KAPPA_31HZ, eta_ch=0.95, pn_in=0.2, solver_options=TIGHT) == pytest.approx(ref["cat"], rel=1e-7)
++    finally:
++        qs.use_cuquantum(False)
