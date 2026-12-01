@@ -23,6 +23,12 @@ reading or for copying by hand if the patch does not apply.
   the kappa ~ 10 solve runs with the step budget, and the GPU backend matches the CPU
   (skipped without qutip-cuquantum). CPU part ~2 min.
 
+* `examples/radiation_pressure_qfi_gpu.py` (new): QFI vs frequency for coherent, squeezed-vacuum
+  and Fock probes through `get_state_single_mode_rp`, cutoff ladder per point, GPU via
+  `use_cuquantum()` when available and CPU otherwise; prints the lossless 8 Var(x) check.
+  `--quick` runs three high frequencies as a CPU-friendly smoke test (~10 s); loss flags
+  such as `--eta-ch 0.95` show the frequency dependence appear.
+
 ## Why
 
 With the backend on, `get_state_single_mode_rp` and `calculate_qfi` run unchanged on the GPU
