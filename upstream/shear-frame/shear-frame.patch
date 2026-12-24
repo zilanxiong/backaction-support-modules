@@ -1,0 +1,336 @@
+diff --git a/python/examples/radiation_pressure_qfi_gpu.py b/python/examples/radiation_pressure_qfi_gpu.py
+index b77068d..0533464 100644
+--- a/python/examples/radiation_pressure_qfi_gpu.py
++++ b/python/examples/radiation_pressure_qfi_gpu.py
+@@ -8,6 +8,7 @@ loss / phase-noise settings on the command line to see the frequency dependence
+     python examples/radiation_pressure_qfi_gpu.py                     # back-action only
+     python examples/radiation_pressure_qfi_gpu.py --eta-ch 0.95       # + channel loss
+     python examples/radiation_pressure_qfi_gpu.py --quick             # 3 high frequencies: a smoke test (CPU-friendly)
++    python examples/radiation_pressure_qfi_gpu.py --frame shear --eta-ch 0.95   # full band in minutes on a CPU
+ 
+ With ``qutip-cuquantum`` installed and a CUDA GPU present the channel runs on the GPU
+ (``use_cuquantum``); otherwise it runs on the CPU with identical results. Without loss the
+@@ -41,9 +42,10 @@ def var_x(psi):
+     return float(np.real(qt.expect(x * x, psi) - qt.expect(x, psi) ** 2))
+ 
+ 
+-def cutoff_ladder(kappa, n_rungs=6):
+-    """Cutoffs to try: the sheared state's extent grows with kappa (~150 kappa levels to start)."""
+-    N0 = int(max(160, 150 * kappa))
++def cutoff_ladder(kappa, n_rungs=6, frame="lab"):
++    """Cutoffs to try. Lab frame: the sheared state's extent grows with kappa (~150 kappa levels
++    to start). Shear frame: the state does not stretch, so the ladder is the same at every kappa."""
++    N0 = int(max(160, 150 * kappa)) if frame == "lab" else 160
+     return [int(N0 * GROWTH ** i) for i in range(n_rungs)]
+ 
+ 
+@@ -51,7 +53,7 @@ def converged_qfi(psi, kappa, channel, rtol=1e-3):
+     """Climb the ladder until two consecutive cutoffs agree to rtol. The probe is built once;
+     get_state_single_mode zero-pads it to each N_basis."""
+     history = []
+-    for N in cutoff_ladder(kappa):
++    for N in cutoff_ladder(kappa, frame=channel.get("frame", "lab")):
+         F = qs.calculate_qfi(dynamics=qs.get_state_single_mode_rp, param_type="epsilon_a",
+                              rho=psi, N_basis=N, kappa_ba=kappa, solver_options=SOLVER, **channel)
+         history.append((N, F))
+@@ -68,8 +70,13 @@ def main():
+     ap.add_argument("--eta-out", type=float, default=1.0)
+     ap.add_argument("--quick", action="store_true", help="3 frequencies (1 kHz, 316 Hz, 100 Hz) instead of 25")
+     ap.add_argument("--cpu", action="store_true", help="do not use the GPU even if available")
++    ap.add_argument("--frame", choices=["lab", "shear"], default="lab",
++                    help="lab: Fock basis as is (cutoff grows with kappa); shear: frame moving with the "
++                         "shear, ~200 levels at any kappa (CPU is enough; forces --cpu)")
+     args = ap.parse_args()
+-    channel = dict(eta_in=args.eta_in, pn_in=args.pn_in, eta_ch=args.eta_ch, eta_out=args.eta_out)
++    channel = dict(eta_in=args.eta_in, pn_in=args.pn_in, eta_ch=args.eta_ch, eta_out=args.eta_out, frame=args.frame)
++    if args.frame == "shear":
++        args.cpu = True
+     lossless = all(v == 1.0 for k, v in channel.items() if k.startswith("eta")) and args.pn_in == 0.0
+ 
+     # 1. Build every input state BEFORE switching the GPU backend on: with the backend as the
+@@ -85,7 +92,7 @@ def main():
+             device = "gpu"
+         except ImportError as err:
+             print(f"(qutip-cuquantum not available, running on CPU: {err})")
+-    print(f"device: {device}   channel: {channel}   nbar = {NBAR}")
++    print(f"device: {device}   frame: {args.frame}   channel: {channel}   nbar = {NBAR}")
+ 
+     # 3. Sweep, high frequencies first (they are cheap).
+     freqs = np.array([1000.0, 316.2, 100.0]) if args.quick else np.logspace(1, 3, 25)[::-1]
+diff --git a/python/quantum_sensing/__init__.py b/python/quantum_sensing/__init__.py
+index abc2d84..d7365d2 100644
+--- a/python/quantum_sensing/__init__.py
++++ b/python/quantum_sensing/__init__.py
+@@ -13,7 +13,7 @@ from quantum_sensing.conversions import (
+ from quantum_sensing.gpu import use_cuquantum
+ from quantum_sensing.dynamics import (
+     get_state_mzi_heis, get_state_arms, get_state_single_mode,
+-    get_state_single_mode_rp, apply_bs,
++    get_state_single_mode_rp, shear_unitary, apply_bs,
+ )
+ 
+ from quantum_sensing.sld import (
+diff --git a/python/quantum_sensing/dynamics.py b/python/quantum_sensing/dynamics.py
+index 120bd3d..19e22bd 100644
+--- a/python/quantum_sensing/dynamics.py
++++ b/python/quantum_sensing/dynamics.py
+@@ -319,7 +319,7 @@ def get_state_single_mode(
+ # Beam splitter  (Julia: apply_bs)
+ # ---------------------------------------------------------------------------
+ 
+-def get_state_single_mode_rp(*, kappa_ba=0.0, t_final=1.0, N_basis=20, **kwargs):
++def get_state_single_mode_rp(*, kappa_ba=0.0, t_final=1.0, N_basis=20, frame="lab", **kwargs):
+     """Single-mode channel with radiation-pressure back-action:
+     H_BA = ba_to_g(kappa_ba, t_final) * x^2, x = (a + a†)/√2, i.e. the
+     ponderomotive shear b2 = a2 - kappa_ba a1. The GW-frame signal is the
+@@ -328,7 +328,22 @@ def get_state_single_mode_rp(*, kappa_ba=0.0, t_final=1.0, N_basis=20, **kwargs)
+     Calibrate kappa_ba with  (KLMTV free-mass gain; aLIGO-like defaults give
+     kappa_ba ~ 1 at Omega ~ 2*pi*30 Hz for current LIGO). Mirrors Julia
+     QuantumSensing.get_state_single_mode_rp.
++
++    frame : "lab" (default) or "shear"
++        "lab" integrates in the Fock basis as is. The shear stretches the state
++        (Var p grows by kappa_ba^2 Var x), so the cutoff needed grows with kappa_ba:
++        thousands of levels for a 5-photon squeezed probe at kappa_ba ~ 10.
++        "shear" integrates in the frame moving with the shear (the interaction
++        picture of H_BA): the same channel, exactly, with ~200 levels at any
++        kappa_ba. The returned state is expressed in that frame; the lab state is
++        U rho U† with U = shear_unitary(kappa_ba, N_basis, t_final). Any quantity
++        invariant under a parameter-independent unitary, the QFI in particular, is
++        the same in both frames. See _get_state_single_mode_rp_shear.
+     """
++    if frame == "shear":
++        return _get_state_single_mode_rp_shear(kappa_ba=kappa_ba, t_final=t_final, N_basis=N_basis, **kwargs)
++    if frame != "lab":
++        raise ValueError(f"frame must be 'lab' or 'shear', got {frame!r}")
+     a = qt.destroy(N_basis)
+     x2 = (a + a.dag()) ** 2 / 2
+     return get_state_single_mode(
+@@ -336,6 +351,124 @@ def get_state_single_mode_rp(*, kappa_ba=0.0, t_final=1.0, N_basis=20, **kwargs)
+         t_final=t_final, N_basis=N_basis, **kwargs)
+ 
+ 
++def shear_unitary(kappa_ba, N_basis, t_final=1.0):
++    """U = exp(-i g t_final x^2), g = ba_to_g(kappa_ba, t_final): maps a shear-frame state
++    back to the lab frame, rho_lab = U rho_frame U†. (Only meaningful when N_basis also
++    holds the lab-frame state, i.e. at small kappa_ba.)"""
++    a = qt.destroy(N_basis)
++    x2 = (a + a.dag()) ** 2 / 2
++    return (-1j * ba_to_g(kappa_ba, t_final) * t_final * x2).expm()
++
++
++def _get_state_single_mode_rp_shear(
++    *,
++    kappa_ba=0.0,
++    t_final=1.0,
++    N_basis=20,
++    Delta=0.0,
++    epsilon_a=0.0,
++    epsilon_p=0.0,
++    eta_in=1.0,
++    eta_ch=1.0,
++    eta_out=1.0,
++    pn_in=0.0,
++    pn_ch=0.0,
++    pn_out=0.0,
++    sigma_a=0.0,
++    sigma_p=0.0,
++    rho=None,
++    H_extra=None,
++    solver_options=None,
++):
++    """The radiation-pressure channel integrated in the frame moving with the shear.
++
++    With U(t) = exp(-i g t x^2), g = ba_to_g(kappa_ba, t_final), the frame state
++    rho~(t) = U(t)† rho(t) U(t) obeys a Lindblad equation of the same form with every
++    operator conjugated by U(t) and the shear term removed from the Hamiltonian:
++
++        x   -> x                          (commutes with x^2)
++        a   -> a - i g t (a + a†)         ([x^2, a] = -(a + a†); the series stops here)
++        p   -> p - 2 g t x                (so i(a† - a) -> i(a† - a) - 2 g t (a + a†))
++        n   -> n - (g t / 2){q, pq} + g^2 t^2 q^2,  q = a + a†, pq = i(a† - a)
++
++    Stage 1 (input noise) precedes the shear and is unchanged. Stage 2 uses the
++    time-dependent operators above with t running over [0, t_final]. Stage 3 (output
++    noise) acts on the lab state at t_final, i.e. on the frame state with the
++    operators frozen at t = t_final. The returned state is the frame state at the
++    end of stage 3; its QFI for any of the channel parameters equals the lab-frame
++    QFI, since the two differ by the parameter-independent unitary U(t_final).
++
++    Why it is cheap: the frame state never acquires the shear's kappa_ba^2 Var(x)
++    spread, so ~200 levels converge a 5-photon probe at kappa_ba ~ 10, where the lab
++    frame needs thousands.
++
++    Solver tolerances: for the epsilon_a signal, ``solver_options=dict(atol=1e-12,
++    rtol=1e-10, nsteps=1_000_000)`` reproduces the lab frame to ~1e-7. Parameters that
++    enter through the time-dependent coefficients (epsilon_p, Delta, pn_ch, sigma_p)
++    want rtol ~1e-12 when calculate_qfi differentiates numerically; at ~200 levels that
++    is still seconds per solve.
++    """
++    if H_extra is not None:
++        raise ValueError("H_extra is not supported in the shear frame")
++    opts = {} if solver_options is None else {"options": solver_options}
++    rho0 = qt.ket2dm(qt.coherent(N_basis, 1.0)) if rho is None else _ensure_dm(rho, N_basis)
++
++    a = qt.destroy(N_basis)
++    n_op = a.dag() * a
++    q = a + a.dag()                     # sqrt(2) x
++    pq = 1j * (a.dag() - a)             # sqrt(2) p
++    g = ba_to_g(kappa_ba, t_final)
++    qpq = q * pq + pq * q
++    q2 = q * q
++
++    def a_t(t):          # U(t)† a U(t)
++        return a - 1j * g * t * q
++
++    def pq_t(t):         # U(t)† pq U(t)
++        return pq - 2.0 * g * t * q
++
++    def n_t(t):          # U(t)† n U(t)
++        return n_op - 0.5 * g * t * qpq + g * g * t * t * q2
++
++    # --- Stage 1: input noise (before the shear; identical to the lab frame) ---
++    L_in = []
++    if eta_in < 1.0:
++        L_in.append(np.sqrt(loss_to_kappa(1 - eta_in)) * a)
++    if pn_in > 0.0:
++        L_in.append(np.sqrt(phirms_to_chi(pn_in)) * n_op)
++    rho1 = rho0 if not L_in else qt.mesolve(0 * n_op, rho0, [0, 1.0], L_in, **opts).states[-1]
++
++    # --- Stage 2: sensing, time-dependent operators in the frame ---
++    # H~(t) = Delta n(t) + epsilon_a q + epsilon_p pq(t); the shear term is gone.
++    H = qt.QobjEvo([Delta * n_op + epsilon_a * q + epsilon_p * pq,
++                    [q, lambda t: -2.0 * g * t * epsilon_p],
++                    [qpq, lambda t: -0.5 * g * t * Delta],
++                    [q2, lambda t: g * g * t * t * Delta]])
++    L_ch = []
++    if eta_ch < 1.0:
++        k = np.sqrt(loss_to_kappa(1 - eta_ch, t_final))
++        L_ch.append(qt.QobjEvo([k * a, [k * q, lambda t: -1j * g * t]]))
++    if pn_ch > 0.0:
++        c = np.sqrt(phirms_to_chi(pn_ch, t_final))
++        L_ch.append(qt.QobjEvo([c * n_op, [c * qpq, lambda t: -0.5 * g * t], [c * q2, lambda t: g * g * t * t]]))
++    if sigma_a > 0.0:
++        L_ch.append(np.sqrt(sigma_a) * q)
++    if sigma_p > 0.0:
++        s = np.sqrt(sigma_p)
++        L_ch.append(qt.QobjEvo([s * pq, [s * q, lambda t: -2.0 * g * t]]))
++    rho2 = qt.mesolve(H, rho1, [0.0, t_final], L_ch, **opts).states[-1]
++
++    # --- Stage 3: output noise on the lab state at t_final = frame operators frozen at t_final ---
++    L_out = []
++    if eta_out < 1.0:
++        L_out.append(np.sqrt(loss_to_kappa(1 - eta_out)) * a_t(t_final))
++    if pn_out > 0.0:
++        L_out.append(np.sqrt(phirms_to_chi(pn_out)) * n_t(t_final))
++    if not L_out:
++        return rho2
++    return qt.mesolve(0 * n_op, rho2, [0, 1.0], L_out, **opts).states[-1]
++
++
+ def apply_bs(rho_in, N_basis, reverse=False, theta=np.pi / 4):
+     """
+     Apply a beam-splitter unitary U_BS = exp(theta (a_C^dag a_D - a_D^dag a_C)).
+diff --git a/python/tests/test_shear_frame.py b/python/tests/test_shear_frame.py
+new file mode 100644
+index 0000000..a215c33
+--- /dev/null
++++ b/python/tests/test_shear_frame.py
+@@ -0,0 +1,97 @@
++"""get_state_single_mode_rp(frame="shear"): the radiation-pressure channel integrated in the
++frame moving with the shear. Checks: agreement with the lab frame where the lab frame converges,
++the lossless closed form 8 Var(x) at kappa_ba ~ 10, a Gaussian closed form with output loss at
++kappa_ba ~ 10, the epsilon_p (non-commuting) signal, dephasing/quadrature-noise terms, and that
++~200 levels suffice at large kappa_ba. CPU, ~2 min.
++"""
++import numpy as np
++import pytest
++import qutip as qt
++
++import quantum_sensing as qs
++
++TIGHT = dict(atol=1e-12, rtol=1e-10, nsteps=1_000_000)
++
++
++def _probe(name, N, nbar=5.0):
++    if name == "coherent":
++        return qt.coherent(N, np.sqrt(nbar))
++    if name == "squeezed":
++        return (qt.squeeze(N, -np.arcsinh(np.sqrt(nbar))) * qt.fock(N, 0)).unit()
++    if name == "cat":
++        return (qt.coherent(N, 2.24) + qt.coherent(N, -2.24)).unit()
++    if name == "fock":
++        return qt.fock(N, int(nbar))
++    raise ValueError(name)
++
++
++def _var_x(psi):
++    a = qt.destroy(psi.shape[0]); x = (a + a.dag()) / np.sqrt(2)
++    return float(np.real(qt.expect(x * x, psi) - qt.expect(x, psi) ** 2))
++
++
++def _qfi(psi, N, param="epsilon_a", **ch):
++    return qs.calculate_qfi(dynamics=qs.get_state_single_mode_rp, param_type=param,
++                            rho=psi, N_basis=N, solver_options=TIGHT, **ch)
++
++
++@pytest.mark.parametrize("probe, channel", [
++    ("squeezed", dict(eta_ch=0.95)),
++    ("cat", dict(eta_ch=0.95, pn_in=0.2)),
++    ("fock", dict(eta_in=0.95, pn_in=0.2, eta_ch=0.99, eta_out=0.9)),
++    ("coherent", dict(eta_in=0.9, eta_out=0.9, pn_ch=0.1)),
++    ("coherent", dict(eta_ch=0.95, sigma_a=0.05, sigma_p=0.05, pn_out=0.1)),
++])
++def test_shear_frame_matches_lab_frame_where_the_lab_frame_converges(probe, channel):
++    # same 160-level probe in both frames; the lab frame needs ~320 levels to converge at
++    # kappa ~ 1 (the squeezed probe reads 35.9439 at 160, 35.9524 at 320 and 480), the shear
++    # frame is converged at 160 (35.952440 at 160, 220 and 300)
++    psi = _probe(probe, 160)
++    lab = _qfi(psi, 320, kappa_ba=0.949, frame="lab", **channel)
++    shear = _qfi(psi, 160, kappa_ba=0.949, frame="shear", **channel)
++    assert shear == pytest.approx(lab, rel=2e-6)
++
++
++def test_lossless_qfi_is_eight_var_x_at_large_kappa():
++    for probe in ("squeezed", "cat", "fock"):
++        psi = _probe(probe, 200)
++        assert _qfi(psi, 200, kappa_ba=9.53, frame="shear") == pytest.approx(8 * _var_x(psi), rel=1e-7)
++
++
++def test_gaussian_closed_form_with_output_loss_at_large_kappa():
++    # coherent probe, loss eta after the shear: F = 4 eta / (1 + eta (1 - eta) kappa^2)
++    eta, kappa = 0.95, 9.53
++    psi = _probe("coherent", 160)
++    assert _qfi(psi, 160, kappa_ba=kappa, eta_out=eta, frame="shear") == pytest.approx(
++        4 * eta / (1 + eta * (1 - eta) * kappa ** 2), rel=1e-6)
++
++
++def test_epsilon_p_signal_does_not_commute_with_the_shear():
++    # generator accumulated over the stage: sqrt(2) (p - kappa x / 2); coherent probe -> 4 (1 + kappa^2/4)
++    # In the shear frame epsilon_p enters through a time-dependent coefficient; the central
++    # difference then needs a tighter solver tolerance than for epsilon_a (rtol 1e-10 leaves
++    # a 4e-5 error, 1e-12 a 4e-7 one). The frame is cheap enough that this costs nothing.
++    kappa = 2.0
++    psi = _probe("coherent", 200)
++    expected = 4 * (1 + kappa ** 2 / 4)
++    tighter = dict(atol=1e-14, rtol=1e-12, nsteps=10_000_000)
++    F = qs.calculate_qfi(dynamics=qs.get_state_single_mode_rp, param_type="epsilon_p", rho=psi, N_basis=200,
++                         solver_options=tighter, kappa_ba=kappa, frame="shear")
++    assert F == pytest.approx(expected, rel=1e-6)
++    assert _qfi(psi, 300, kappa_ba=kappa, param="epsilon_p", frame="lab") == pytest.approx(expected, rel=1e-6)
++
++
++def test_two_hundred_levels_suffice_at_large_kappa():
++    psi160, psi220 = _probe("squeezed", 160), _probe("squeezed", 220)
++    a = _qfi(psi160, 160, kappa_ba=9.53, eta_ch=0.95, frame="shear")
++    b = _qfi(psi220, 220, kappa_ba=9.53, eta_ch=0.95, frame="shear")
++    assert a == pytest.approx(b, rel=1e-5)
++    assert a == pytest.approx(2.40, rel=2e-2)          # the converged 10 Hz value found by the lab-frame ladder
++
++
++def test_shear_unitary_returns_to_the_lab_state_at_small_kappa():
++    psi = _probe("cat", 160)
++    lab = qs.get_state_single_mode_rp(rho=psi, N_basis=160, kappa_ba=0.3, eta_ch=0.95, solver_options=TIGHT)
++    fr = qs.get_state_single_mode_rp(rho=psi, N_basis=160, kappa_ba=0.3, eta_ch=0.95, solver_options=TIGHT, frame="shear")
++    U = qs.shear_unitary(0.3, 160)
++    assert (U * fr * U.dag() - lab).norm() < 1e-7
