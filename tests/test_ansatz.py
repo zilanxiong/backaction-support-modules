@@ -54,4 +54,4 @@ def test_displaced_squeezed_recurrence_matches_the_matrix_exponential():
     for al, r in ((1.0 - 0.7j, 0.5 + 0.2j), (2.2, -1.4), (0.3j, 1.5j), (1.5, 0.0), (0.0, 1.2 - 0.4j), (-1.1 + 0.4j, 0.05)):
         ref = (displace_vector(al, squeezed_vacuum(r, 4 * D)) if abs(al) > 0 else squeezed_vacuum(r, 4 * D))[: 2 * D]
         got = displaced_squeezed_vacuum(al, r, 2 * D)
-        assert abs(abs(np.vdot(ref, got)) / np.linalg.norm(ref) - 1) < 1e-10, (al, r)
+        assert abs(np.vdot(ref, got) / np.linalg.norm(ref) - 1) < 1e-10, (al, r)     # phase included

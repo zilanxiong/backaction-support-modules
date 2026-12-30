@@ -57,12 +57,14 @@ def displaced_squeezed_vacuum(alpha, r, d):
     """
     rr = abs(r)
     mu = np.cosh(rr)
-    nu = (r / rr) * np.sinh(rr) if rr > 1e-14 else 0.0
+    phase = (r / rr) if rr > 1e-14 else 1.0
+    nu = phase * np.sinh(rr)
     beta = mu * alpha + nu * np.conj(alpha)
     c = np.zeros(d, dtype=complex)
-    c[0] = 1.0
+    # <0|D(alpha)S(r)|0>: carries the component's phase, which matters inside a superposition
+    c[0] = np.exp(-0.5 * abs(alpha) ** 2 - 0.5 * np.conj(alpha) ** 2 * phase * np.tanh(rr)) / np.sqrt(mu)
     if d > 1:
-        c[1] = beta / mu
+        c[1] = beta * c[0] / mu
     sq = np.sqrt(np.arange(d))
     for n in range(1, d - 1):
         c[n + 1] = (beta * c[n] - nu * sq[n] * c[n - 1]) / (mu * sq[n + 1])
