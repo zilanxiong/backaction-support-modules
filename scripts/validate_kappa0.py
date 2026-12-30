@@ -47,8 +47,10 @@ def check_stored_states(kc, eta, pn_values, nsup_max):
                     continue
                 psi = quarter_turn(qs.reconstruct_state(e, N_basis=kc.d_in).unit()).full().ravel()
                 ours = kc.qfi(psi, pn_in=pn)
+                n = float(np.sum(np.arange(kc.d_in) * np.abs(psi) ** 2))
                 rows.append(dict(pn=pn, state_type=st, nsup=e["n_sups"], paper_qfi=e["qfi"], paper_N_basis=e["N_basis"],
-                                 ours_on_paper_state=ours, rel=ours / e["qfi"] - 1))
+                                 paper_N_actual=e["N_actual"], mean_photon_here=n, ours_on_paper_state=ours,
+                                 rel=ours / e["qfi"] - 1))
     return rows
 
 
@@ -82,10 +84,12 @@ def main():
 
     print("\nA. paper's stored states on our channel", flush=True)
     stored = check_stored_states(kc, eta, args.pn, args.nsup_max)
-    print(f"{'pn':>4} {'family':9} {'nsup':>4} {'paper QFI':>10} {'N_basis':>7} {'ours':>10} {'rel':>9}")
+    print(f"{'pn':>4} {'family':9} {'nsup':>4} {'paper QFI':>10} {'N_basis':>7} {'paper <n>':>9} {'<n> here':>9} {'ours':>10} {'rel':>9}")
     for r in stored:
         print(f"{r['pn']:4.2f} {r['state_type']:9} {r['nsup']:4d} {r['paper_qfi']:10.4f} {r['paper_N_basis']:7d} "
-              f"{r['ours_on_paper_state']:10.4f} {r['rel']:+9.1e}", flush=True)
+              f"{r['paper_N_actual']:9.4f} {r['mean_photon_here']:9.4f} {r['ours_on_paper_state']:10.4f} {r['rel']:+9.1e}", flush=True)
+    print("(a state whose <n> here exceeds N_target carries photons the paper's smaller basis did not count;"
+          " its QFI is then not attainable under the constraint)", flush=True)
 
     opt = []
     if not args.no_optimize:
