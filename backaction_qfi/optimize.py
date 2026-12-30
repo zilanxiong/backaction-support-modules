@@ -52,6 +52,26 @@ class Objective:
         excess = mean_photon(psi) - self.n_target
         return -F + self.w_n * max(0.0, excess) ** 2
 
+    def batch(self, params_T):
+        """Costs of a whole population; ``params_T`` is (dim, S) as SciPy's vectorized DE passes it."""
+        P = np.asarray(params_T, float)
+        P = P.T if P.ndim == 2 else P[None, :]
+        S = P.shape[0]
+        self.evaluations += S
+        Psi = np.zeros((S, self.d), dtype=complex); ok = np.ones(S, bool)
+        for i, row in enumerate(P):
+            try:
+                Psi[i] = self.state(row)
+            except ValueError:
+                ok[i] = False
+        F = np.zeros(S)
+        for w, ch in zip(self.w, self.channels):
+            F += w * ch.qfi_batch(Psi, self.pn_in)
+        n = np.abs(Psi) ** 2 @ np.arange(self.d)
+        cost = -F + self.w_n * np.clip(n - self.n_target, 0.0, None) ** 2
+        cost[~ok | ~np.isfinite(cost)] = 1e10
+        return cost
+
 
 @dataclass
 class Result:
@@ -69,7 +89,7 @@ class Result:
 
 def optimize(channels, family, nsup, n_target, *, weights=None, pn_in=0.0, restarts=4, seed=0,
              x0=None, population=20, generations=500, max_evaluations=200_000, local_iter=200, tol=1e-8,
-             verbose=False):
+             verbose=False, device=None):
     """Global + local optimisation; returns the best ``Result`` over ``restarts`` seeds.
 
     Budget as in the paper: a population of ``population * nsup`` members for ``generations * nsup``
@@ -79,6 +99,8 @@ def optimize(channels, family, nsup, n_target, *, weights=None, pn_in=0.0, resta
     if family not in FAMILIES:
         raise ValueError(f"family must be one of {sorted(FAMILIES)}")
     obj = Objective(channels, family, nsup, n_target, weights, pn_in)
+    for ch in channels:
+        ch.use_device(device)                    # None: NumPy; cupy: the GPU
     bnds = bounds(family, nsup, obj.d, n_target)
     dim = len(bnds)
     members = max(population * nsup, 5)
@@ -95,8 +117,8 @@ def optimize(channels, family, nsup, n_target, *, weights=None, pn_in=0.0, resta
         if x0 is not None:
             pop[0] = np.clip(np.asarray(x0, float), lo, hi)
         n_before = obj.evaluations
-        de = differential_evolution(obj, bnds, init=pop, maxiter=gens, tol=tol, seed=rng_seed,
-                                    polish=False, updating="deferred", workers=1)
+        de = differential_evolution(obj.batch, bnds, init=pop, maxiter=gens, tol=tol, seed=rng_seed,
+                                    polish=False, updating="deferred", vectorized=True)
         loc = minimize(obj, de.x, method="L-BFGS-B", bounds=bnds,
                        options=dict(maxiter=local_iter, ftol=1e-12, gtol=1e-9))
         x = loc.x if loc.fun <= de.fun else de.x

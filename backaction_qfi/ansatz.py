@@ -38,12 +38,35 @@ def squeezed_vacuum(r, d):
 
 
 def displace_vector(alpha, psi):
-    """D(alpha) psi by the matrix exponential (d x d; fine for d ~ 100)."""
+    """D(alpha) psi by the matrix exponential (d x d; fine for d ~ 100, ~2 ms)."""
     if abs(alpha) < 1e-12:
         return psi
     d = psi.shape[0]
     a = _a(d)
     return expm(alpha * a.conj().T - np.conj(alpha) * a) @ psi
+
+
+def displaced_squeezed_vacuum(alpha, r, d):
+    """D(alpha) S(r)|0> in closed form (microseconds, no matrix exponential).
+
+    The state is annihilated by b = mu a + nu a^dag with mu = cosh|r|, nu = e^{i phi} sinh|r|
+    (r = |r| e^{i phi}), with eigenvalue beta = mu alpha + nu alpha^*, which gives the three-term
+    recurrence  mu sqrt(n+1) c_{n+1} + nu sqrt(n) c_{n-1} = beta c_n.  It is the Hermite recurrence
+    in disguise (c_n ∝ (nu/2mu)^{n/2} H_n(beta / sqrt(2 mu nu)) / sqrt(n!)), whose forward
+    recursion is stable.  Normalised after truncation.
+    """
+    rr = abs(r)
+    mu = np.cosh(rr)
+    nu = (r / rr) * np.sinh(rr) if rr > 1e-14 else 0.0
+    beta = mu * alpha + nu * np.conj(alpha)
+    c = np.zeros(d, dtype=complex)
+    c[0] = 1.0
+    if d > 1:
+        c[1] = beta / mu
+    sq = np.sqrt(np.arange(d))
+    for n in range(1, d - 1):
+        c[n + 1] = (beta * c[n] - nu * sq[n] * c[n - 1]) / (mu * sq[n + 1])
+    return _unit(c)
 
 
 def fock_sup(params, nsup, d):
@@ -73,7 +96,7 @@ def disp_sqz_sup(params, nsup, d):
         c = c_re + 1j * c_im
         if abs(c) < 1e-14:
             continue
-        psi += c * displace_vector(a_re + 1j * a_im, squeezed_vacuum(r_re + 1j * r_im, d))
+        psi += c * displaced_squeezed_vacuum(a_re + 1j * a_im, r_re + 1j * r_im, d)
     return _unit(psi)
 
 

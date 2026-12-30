@@ -55,10 +55,11 @@ def check_stored_states(kc, eta, pn_values, nsup_max):
 
 
 def _optimise_one(args):
-    path, family, pn, n_target, nsup_max, restarts, seed = args
+    path, family, pn, n_target, nsup_max, restarts, seed, device = args
     kc = KrausChannel.load(path)
     t0 = time.perf_counter()
-    res = grow_components([kc], family, n_target, nsup_max, pn_in=pn, restarts=restarts, seed=seed)
+    dev = __import__("cupy") if device == "cupy" else None
+    res = grow_components([kc], family, n_target, nsup_max, pn_in=pn, restarts=restarts, seed=seed, device=dev)
     return [dict(pn=pn, family=family, nsup=r.nsup, qfi=float(r.weighted_qfi), mean_photon=r.mean_photon,
                  params=r.params.tolist(), evaluations=r.evaluations, seconds=round(time.perf_counter() - t0, 1))
             for r in res]
@@ -73,6 +74,8 @@ def main():
     ap.add_argument("--families", nargs="+", default=list(PAPER_FAMILY), choices=list(PAPER_FAMILY))
     ap.add_argument("--workers", type=int, default=4)
     ap.add_argument("--no-optimize", action="store_true", help="only check the stored states")
+    ap.add_argument("--device", choices=["numpy", "cupy"], default="numpy",
+                    help="cupy: score populations on the GPU (batched products); numpy: CPU")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -94,7 +97,7 @@ def main():
     opt = []
     if not args.no_optimize:
         print("\nB. our optimiser vs the paper's best at each nsup", flush=True)
-        jobs = [(args.channel, PAPER_FAMILY[st], pn, 5.0, args.nsup_max, args.restarts, 11 * k)
+        jobs = [(args.channel, PAPER_FAMILY[st], pn, 5.0, args.nsup_max, args.restarts, 11 * k, args.device)
                 for k, (pn, st) in enumerate((pn, st) for pn in args.pn for st in args.families)]
         with ProcessPoolExecutor(max_workers=args.workers) as ex:
             for rows in ex.map(_optimise_one, jobs):

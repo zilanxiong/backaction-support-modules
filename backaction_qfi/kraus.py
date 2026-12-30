@@ -311,6 +311,72 @@ class KrausChannel:
         """QFI for epsilon_a of the channel output of the pure input psi."""
         return self.g ** 2 * qfi_generator(self.output_factor(psi, pn_in), self.x, self.x2)
 
+    # -- batched evaluation (a population of states at once; NumPy, or CuPy for a GPU)
+    def use_device(self, xp=None):
+        """Select the array module for batched evaluation: ``None``/NumPy, or ``cupy`` for a GPU.
+        The Kraus operators and x are copied to the device once."""
+        if xp is None:
+            import numpy as xp
+        self._xp = xp
+        self._Kflat_dev = xp.asarray(self._Kflat)
+        self._x_dev = xp.asarray(self.x)
+        self._x2_dev = xp.asarray(self.x2)
+        return self
+
+    def qfi_batch(self, Psi, pn_in=0.0, chunk=None):
+        """QFIs of a batch of pure inputs ``Psi`` (S, d_in) in one go; returns a NumPy array (S,).
+
+        Same quantities as ``qfi`` (same Kraus operators, same phase-noise quadrature), evaluated
+        as batched BLAS products and one batched eigendecomposition, in the output's support
+        (rank r * n_phases) when that is smaller than n_out and in the full space otherwise.
+        Runs on a GPU after ``use_device(cupy)``.  ``chunk`` bounds the memory: the work array is
+        r * n_out * chunk * n_phases complex numbers.
+        """
+        if not hasattr(self, "_xp"):
+            self.use_device(None)
+        xp = self._xp
+        Psi = np.asarray(Psi, dtype=complex)
+        if Psi.ndim == 1:
+            Psi = Psi[None, :]
+        S = Psi.shape[0]
+        phi, w = self._phases(pn_in) if pn_in > 0.0 else (np.zeros(1), np.ones(1))
+        M = len(w)
+        rM = self.r * M
+        if chunk is None:
+            chunk = max(1, int(1.5e8 // (self.r * self.n_out * M)))      # ~2.4 GB of complex128 at most
+        out = np.empty(S)
+        phase = (np.exp(1j * np.outer(phi, np.arange(self.d_in))) * np.sqrt(w)[:, None])   # (M, d_in)
+        for s0 in range(0, S, chunk):
+            P = Psi[s0:s0 + chunk]
+            s = P.shape[0]
+            Pq = (phase[None, :, :] * P[:, None, :]).reshape(s * M, self.d_in)            # (s*M, d_in)
+            V = (self._Kflat_dev @ xp.asarray(Pq).T).reshape(self.r, self.n_out, s, M)
+            W = xp.transpose(V, (2, 1, 0, 3)).reshape(s, self.n_out, rM)                  # rho_s = W_s W_s^H
+            Wh = xp.conj(xp.transpose(W, (0, 2, 1)))
+            if rM < self.n_out:
+                G = Wh @ W                                                               # (s, rM, rM)
+                lam, Sv = xp.linalg.eigh(0.5 * (G + xp.conj(xp.transpose(G, (0, 2, 1)))))
+                mask = lam > 1e-14 * xp.maximum(lam.max(axis=1, keepdims=True), 1e-300)
+                lam = xp.where(mask, lam, 0.0)
+                U = (W @ Sv) / xp.sqrt(xp.where(mask, lam, 1.0))[:, None, :] * mask[:, None, :]
+                Uh = xp.conj(xp.transpose(U, (0, 2, 1)))
+                X = Uh @ (self._x_dev @ U)                                                # (s, rM, rM)
+                diag_x2 = xp.real(xp.sum(xp.conj(U) * (self._x2_dev @ U), axis=1))      # (s, rM)
+                leak = xp.clip(diag_x2 - xp.sum(xp.abs(X) ** 2, axis=2), 0.0, None)
+                kernel = 4.0 * xp.sum(lam * leak, axis=1)
+            else:
+                rho = W @ Wh
+                lam, U = xp.linalg.eigh(0.5 * (rho + xp.conj(xp.transpose(rho, (0, 2, 1)))))
+                lam = xp.clip(lam, 0.0, None)
+                X = xp.conj(xp.transpose(U, (0, 2, 1))) @ (self._x_dev @ U)
+                kernel = 0.0
+            li = lam[:, :, None]; lj = lam[:, None, :]
+            den = li + lj
+            wgt = xp.where(den > 1e-300, (li - lj) ** 2 / xp.where(den > 1e-300, den, 1.0), 0.0)
+            F = 2.0 * xp.sum(wgt * xp.abs(X) ** 2, axis=(1, 2)) + kernel
+            out[s0:s0 + s] = np.asarray(F.get() if hasattr(F, "get") else F)
+        return self.g ** 2 * out
+
 
 def dephase(rho, pn_in):
     """The package's input dephasing stage in closed form: rho_ij -> rho_ij exp(-sigma^2 (i-j)^2 / 2)."""

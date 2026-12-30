@@ -99,3 +99,12 @@ def test_lossless_channel_qfi_is_eight_var_x():
     psi = np.zeros(12, complex); psi[2] = 1.0
     assert kc.qfi(psi) == pytest.approx(8 * 2.5, rel=1e-7)        # Fock |2>: Var x = 5/2
     assert mean_photon(psi) == 2.0
+
+
+def test_batched_qfi_matches_the_loop(channel):
+    _, _, _, kc = channel
+    Psi = np.array(list(_probes().values()))
+    for pn in (0.0, 0.25):
+        loop = np.array([kc.qfi(psi, pn) for psi in Psi])
+        assert np.allclose(kc.qfi_batch(Psi, pn), loop, rtol=1e-10)
+        assert np.allclose(kc.qfi_batch(Psi, pn, chunk=1), loop, rtol=1e-10)

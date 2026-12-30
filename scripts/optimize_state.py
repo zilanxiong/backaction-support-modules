@@ -38,6 +38,8 @@ def main():
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--population", type=int, default=20, help="population members per component (paper: 20 nsup)")
     ap.add_argument("--generations", type=int, default=500, help="generations per component (paper: 500 nsup)")
+    ap.add_argument("--device", choices=["numpy", "cupy"], default="numpy",
+                    help="cupy: score populations on the GPU (batched products); numpy: CPU")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -45,9 +47,10 @@ def main():
     freqs = [c.meta.get("freq_hz") for c in channels]
     print(f"{len(channels)} channel(s): f = {freqs} Hz, kappa = {[round(c.channel['kappa_ba'], 4) for c in channels]}", flush=True)
     t0 = time.perf_counter()
+    device = __import__("cupy") if args.device == "cupy" else None
     results = grow_components(channels, args.family, args.n_target, args.nsup_max, pn_in=args.pn_in,
                               restarts=args.restarts, seed=args.seed, population=args.population, generations=args.generations,
-                              verbose=True)
+                              verbose=True, device=device)
     records = []
     for r in results:
         print(f"{args.family} nsup={r.nsup}: weighted QFI {r.weighted_qfi:.4f}  <n> {r.mean_photon:.4f}  "
