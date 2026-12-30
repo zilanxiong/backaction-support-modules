@@ -49,7 +49,7 @@ def test_output_cutoff_holds_every_basis_state(channel):
 def test_kraus_compression_reproduces_the_stored_channel(channel):
     _, pairs, E, kc = channel
     for psi in _probes().values():
-        assert np.abs(kc.output(psi) - apply_pairs(pairs, E, psi)).max() < 1e-9
+        assert np.abs(kc.output(psi) - apply_pairs(pairs, E, psi)).max() < 1e-8     # tail 1e-8 in the fixture
     assert kc.r < 200                                            # rank well below k_max (kappa 2: ~50)
 
 
