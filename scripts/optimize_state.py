@@ -9,11 +9,17 @@ Writes a JSON record per nsup (parameters, QFI per channel, <n>, bookkeeping) to
 """
 import argparse
 import json
+import os
 import sys
 import time
 from pathlib import Path
 
-import numpy as np
+# One evaluation is a few small matrix products (~3 ms); multithreaded BLAS makes it 100x slower
+# through thread start-up and contention.  Parallelise across restarts/families with processes.
+for _v in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+    os.environ.setdefault(_v, "1")
+
+import numpy as np  # noqa: E402
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from backaction_qfi.kraus import KrausChannel  # noqa: E402
