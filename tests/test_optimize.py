@@ -24,11 +24,11 @@ def lossless():
 def test_squeezed_vacuum_is_the_lossless_optimum(lossless):
     N = 1.5
     A = N + np.sqrt(N * (N + 1))
-    res = optimize([lossless], "sqz_vac", 1, N, restarts=2, seed=1, popsize=10, maxiter=150, verbose=False)
+    res = optimize([lossless], "sqz_vac", 1, N, restarts=2, seed=1, population=10, generations=150)
     assert res.weighted_qfi == pytest.approx(4 * (1 + 2 * A), rel=5e-3)
     assert res.mean_photon <= N + 1e-3
 
 
 def test_fock_family_finds_the_largest_allowed_fock_state(lossless):
-    res = optimize([lossless], "fock", 1, 2.0, restarts=1, seed=0, popsize=10, maxiter=100)
+    res = optimize([lossless], "fock", 1, 2.0, restarts=1, seed=0, population=10, generations=100)
     assert res.weighted_qfi == pytest.approx(4 * (2 * 2 + 1), rel=1e-6)      # |2>: 8 Var x = 4(2n+1)

@@ -68,35 +68,43 @@ class Result:
 
 
 def optimize(channels, family, nsup, n_target, *, weights=None, pn_in=0.0, restarts=4, seed=0,
-             x0=None, popsize=20, maxiter=500, local_iter=200, tol=1e-8, verbose=False):
-    """Global + local optimisation; returns the best ``Result`` over ``restarts`` seeds."""
+             x0=None, population=20, generations=500, max_evaluations=200_000, local_iter=200, tol=1e-8,
+             verbose=False):
+    """Global + local optimisation; returns the best ``Result`` over ``restarts`` seeds.
+
+    Budget as in the paper: a population of ``population * nsup`` members for ``generations * nsup``
+    generations (20 nsup and 500 nsup there), capped at ``max_evaluations`` cost evaluations per
+    restart, then L-BFGS-B from the best member.  ``x0`` seeds the first population member.
+    """
     if family not in FAMILIES:
         raise ValueError(f"family must be one of {sorted(FAMILIES)}")
     obj = Objective(channels, family, nsup, n_target, weights, pn_in)
     bnds = bounds(family, nsup, obj.d, n_target)
+    dim = len(bnds)
+    members = max(population * nsup, 5)
+    gens = generations * nsup
+    if members * gens > max_evaluations:
+        gens = max(10, max_evaluations // members)
     best, history = None, []
     t0 = time.perf_counter()
     for k in range(restarts):
         rng_seed = seed + k
-        init = "latinhypercube"
+        rng = np.random.default_rng(rng_seed)
+        lo = np.array([b[0] for b in bnds]); hi = np.array([b[1] for b in bnds])
+        pop = lo + (hi - lo) * rng.random((members, dim))               # SciPy wants the population explicitly
         if x0 is not None:
-            # seed the population with the warm start (paper: previous solution seeds the initial population)
-            dim = len(bnds)
-            rng = np.random.default_rng(rng_seed)
-            pop = np.array([lo + (hi - lo) * rng.random() for lo, hi in bnds] * 1).reshape(1, dim)
-            pop = np.vstack([np.asarray(x0, float)[None, :],
-                             np.array([[lo + (hi - lo) * r for (lo, hi), r in zip(bnds, row)]
-                                       for row in rng.random((max(popsize * nsup - 1, 4), dim))])])
-            init = pop
-        de = differential_evolution(obj, bnds, init=init, popsize=popsize * nsup, maxiter=maxiter * nsup,
-                                    tol=tol, seed=rng_seed, polish=False, updating="deferred", workers=1)
+            pop[0] = np.clip(np.asarray(x0, float), lo, hi)
+        n_before = obj.evaluations
+        de = differential_evolution(obj, bnds, init=pop, maxiter=gens, tol=tol, seed=rng_seed,
+                                    polish=False, updating="deferred", workers=1)
         loc = minimize(obj, de.x, method="L-BFGS-B", bounds=bnds,
                        options=dict(maxiter=local_iter, ftol=1e-12, gtol=1e-9))
         x = loc.x if loc.fun <= de.fun else de.x
         cost = min(loc.fun, de.fun)
-        history.append((rng_seed, float(de.fun), float(cost)))
+        history.append((rng_seed, float(de.fun), float(cost), obj.evaluations - n_before))
         if verbose:
-            print(f"  restart {k}: global {-de.fun:.4f} -> local {-cost:.4f}  ({obj.evaluations} evaluations)", flush=True)
+            print(f"  restart {k}: global {-de.fun:.4f} -> local {-cost:.4f}  "
+                  f"({obj.evaluations - n_before} evaluations, {time.perf_counter() - t0:.0f} s)", flush=True)
         if best is None or cost < best[0]:
             best = (cost, x)
     cost, x = best

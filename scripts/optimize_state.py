@@ -36,8 +36,8 @@ def main():
     ap.add_argument("--pn-in", type=float, default=0.0, help="input phase noise (rad rms), applied analytically")
     ap.add_argument("--restarts", type=int, default=4)
     ap.add_argument("--seed", type=int, default=0)
-    ap.add_argument("--popsize", type=int, default=20, help="population multiplier per component (paper: 20 nsup)")
-    ap.add_argument("--maxiter", type=int, default=500, help="generations per component (paper: 500 nsup)")
+    ap.add_argument("--population", type=int, default=20, help="population members per component (paper: 20 nsup)")
+    ap.add_argument("--generations", type=int, default=500, help="generations per component (paper: 500 nsup)")
     ap.add_argument("--out", required=True)
     args = ap.parse_args()
 
@@ -46,7 +46,7 @@ def main():
     print(f"{len(channels)} channel(s): f = {freqs} Hz, kappa = {[round(c.channel['kappa_ba'], 4) for c in channels]}", flush=True)
     t0 = time.perf_counter()
     results = grow_components(channels, args.family, args.n_target, args.nsup_max, pn_in=args.pn_in,
-                              restarts=args.restarts, seed=args.seed, popsize=args.popsize, maxiter=args.maxiter,
+                              restarts=args.restarts, seed=args.seed, population=args.population, generations=args.generations,
                               verbose=True)
     records = []
     for r in results:

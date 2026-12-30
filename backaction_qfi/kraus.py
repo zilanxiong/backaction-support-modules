@@ -154,33 +154,38 @@ def _choi_apply(pairs, E, V, d_in):
     return out.reshape(V.shape)
 
 
-def kraus_from_pairs(pairs, E, d_in, k_max=3000, n_iter=3, tail=1e-6, seed=0):
+def kraus_from_pairs(pairs, E, d_in, k_max=3000, n_iter=3, tail=1e-6, seed=0, k_start=128):
     """Kraus operators from the stored pairs by a randomised eigendecomposition of the Choi matrix.
 
     Returns ``(K, lam, info)``: ``K`` of shape (r, n_out, d_in), ``lam`` the kept Choi eigenvalues,
     ``info`` with the dropped trace and whether the rank exceeded ``k_max``.  The Choi trace is
     d_in (minus the output-cutoff deficits); eigenvalues are kept, largest first, until the
     dropped remainder is below ``tail`` (a trace-norm bound on the channel error; tail 1e-6
-    changes QFIs by ~1e-7).  Back-action with loss is a partial x measurement and has a high
-    Kraus rank at large kappa_ba (hundreds at d_in = 20, thousands at d_in = 100), so ``k_max``
-    must be comfortably above the rank; the randomised method costs O(k_max) Choi applications.
+    changes QFIs by ~1e-7).  The subspace size starts at ``k_start`` and doubles until the
+    remainder outside it is below ``tail`` or ``k_max`` is reached, so a low-rank channel (pure
+    loss: rank ~20) costs seconds and a high-rank one (back-action with loss at 10 Hz is a
+    partial x measurement: rank in the thousands) is still found.
     """
     n_out = E.shape[1]
     dim = d_in * n_out
-    m = min(k_max, dim)
     total = float(sum(np.trace(Eij).real for (i, j), Eij in zip(pairs, E) if i == j))
     rng = np.random.default_rng(seed)
-    Q = rng.standard_normal((dim, m)) + 1j * rng.standard_normal((dim, m))
-    Q, _ = np.linalg.qr(Q)
-    for _ in range(n_iter):
-        Q, _ = np.linalg.qr(_choi_apply(pairs, E, Q, d_in))
-    CQ = _choi_apply(pairs, E, Q, d_in)
-    B = Q.conj().T @ CQ
-    B = 0.5 * (B + B.conj().T)
-    lam, S = np.linalg.eigh(B)
-    order = np.argsort(lam)[::-1]
-    lam, S = np.clip(lam[order], 0.0, None), S[:, order]
-    uncomputed = total - float(lam.sum())
+    m = min(k_start, dim, k_max)
+    while True:
+        Q = rng.standard_normal((dim, m)) + 1j * rng.standard_normal((dim, m))
+        Q, _ = np.linalg.qr(Q)
+        for _ in range(n_iter):
+            Q, _ = np.linalg.qr(_choi_apply(pairs, E, Q, d_in))
+        CQ = _choi_apply(pairs, E, Q, d_in)
+        B = Q.conj().T @ CQ
+        B = 0.5 * (B + B.conj().T)
+        lam, S = np.linalg.eigh(B)
+        order = np.argsort(lam)[::-1]
+        lam, S = np.clip(lam[order], 0.0, None), S[:, order]
+        uncomputed = total - float(lam.sum())
+        if uncomputed <= tail or m >= min(k_max, dim):
+            break
+        m = min(2 * m, k_max, dim)
     rank_exceeded = uncomputed > tail and m < dim
     # keep the largest eigenvalues until the dropped remainder (computed tail + uncomputed) < tail
     dropped_if_cut_here = uncomputed + np.concatenate([np.cumsum(lam[::-1])[::-1][1:], [0.0]])
@@ -189,7 +194,8 @@ def kraus_from_pairs(pairs, E, d_in, k_max=3000, n_iter=3, tail=1e-6, seed=0):
     lam, U = lam[:r], Q @ S[:, :r]
     # vec index = i * n_out + a  ->  K_k[a, i]
     K = (np.sqrt(lam)[:, None, None] * U.T.reshape(r, d_in, n_out)).transpose(0, 2, 1)
-    info = dict(total=total, dropped=float(total - lam.sum()), uncomputed=uncomputed, rank_exceeded=rank_exceeded, k_max=k_max)
+    info = dict(total=total, dropped=float(total - lam.sum()), uncomputed=uncomputed, rank_exceeded=rank_exceeded,
+                k_max=k_max, subspace=m)
     return np.ascontiguousarray(K), lam, info
 
 
