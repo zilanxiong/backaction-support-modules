@@ -54,3 +54,32 @@ opt, entry = load_probe("fock_sup", "loss_ch", 0.85, 0.2, N_target=5, N_basis=12
 
 Conventions: hbar = 1, x = (a + a^dagger)/sqrt(2), unit stage duration, GW signal on
 `epsilon_a` (generator x). Lossless QFI = 8 Var(x), independent of kappa.
+
+## Optimiser pipeline (Python throughout)
+
+The optimiser works on the package's shear-frame channel, precomputed once per channel
+parameter point and stored as Kraus operators, so that evaluating a candidate state costs
+milliseconds instead of a master-equation solve.  Everything is Python: the channel is
+`quantum_sensing.get_state_single_mode_rp(frame="shear")`, the search is SciPy.
+
+1. **Precompute a channel point** (CPU, parallel over cores; ~30 min at 10 Hz on a 28-core node,
+   minutes above 100 Hz):
+   ```bash
+   python scripts/precompute_channel.py --freq-hz 10 --eta-ch 0.99 --eta-out 0.90 --out channels/stack/f0010.000.npz
+   sbatch --export=ALL,TAG=stack,ETA_CH=0.99,ETA_OUT=0.90 scripts/precompute_channels.slurm   # 9 frequencies as a job array
+   ```
+   The script pushes every |i><j| of a 100-level input space through the package, compresses the
+   result (`backaction_qfi.kraus`), and checks it against the stored outputs and against the
+   package's own QFI for two probes before saving.
+2. **Optimise** a state family on one channel (per-frequency optimum) or on several with
+   weights (one robust state for the band); input phase noise is applied analytically:
+   ```bash
+   python scripts/optimize_state.py --channels channels/stack/f0010.000.npz --family sqz_vac --nsup-max 3 --n-target 5 --out results/opt/stack_f10_sqz.json
+   python scripts/optimize_state.py --channels channels/stack/*.npz --family disp_sqz --nsup-max 2 --n-target 5 --pn-in 0.03 --out results/opt/stack_band_dsq.json
+   ```
+   Families and bounds follow the paper (`backaction_qfi.ansatz`); the search is differential
+   evolution followed by L-BFGS-B with restarts and warm starts (`backaction_qfi.optimize`).
+
+Tests: `tests/test_kraus.py` (Kraus channel vs package, closed forms, phase-noise route),
+`tests/test_ansatz.py` (conventions vs `quantum_sensing.reconstruct_*`), `tests/test_optimize.py`
+(known lossless optima).
