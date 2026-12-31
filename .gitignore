@@ -8,3 +8,5 @@ __pycache__/
 data/optimised_states/states.h5
 logs/
 *.executed.ipynb
+channels/
+*.executed.ipynb
